@@ -14,7 +14,7 @@ A Python CLI tool that aggregates film scores from OMDb, Metacritic, and Letterb
 
 For every title in a personal Movies.xlsx watchlist, the tool:
 
-1. Fetches **Metascore** and **IMDB rating** from the [OMDb API](http://www.omdbapi.com/)
+1. Fetches **Metascore** and **IMDB rating** from the [OMDb API](http://www.omdbapi.com/), and fills IMDb ratings OMDb doesn't have yet from [IMDb's daily ratings dataset](https://developer.imdb.com/non-commercial-datasets/)
 2. Scrapes **critic review count** and **Metascore** from Metacritic:
    - For 4+ reviews: Uses published Metascore
    - For 1-3 reviews: Averages individual critic scores from the reviews page
@@ -36,6 +36,11 @@ For every title in a personal Movies.xlsx watchlist, the tool:
 - **Cloudflare-safe Metacritic requests** — Metacritic sits behind Cloudflare, which fingerprints the TLS handshake and serves older Python/OpenSSL builds a 403 "Just a moment…" challenge even with browser headers. Metacritic requests go through [`curl_cffi`](https://github.com/lexiforest/curl_cffi) impersonating Chrome, so it works regardless of the local Python build.
 - **Letterboxd lookup that survives odd titles** — a film's page is tried by slug first (year-suffixed when the year is known). If that fails, Letterboxd is asked for the film by the IMDb ID OMDb returned, then searched by title through its API (the site's own search pages sit behind a Cloudflare challenge and answer 403). A search result is only used when its title matches, or overlaps and the release year confirms it; a title that finds nothing is searched again without bracketed notes or a subtitle, so a row called `The Paradise (Telugu)` still finds *The Paradise*.
 - **Year disambiguation** — an optional `Year` column steers all three sources to the right film when several share a title (e.g. *Parasite* 2019 vs. 1982). Left blank, it's filled with the year the sources matched, or left blank when they disagree; `--manual` asks for it.
+- **IMDb ratings for new releases** — OMDb lags weeks behind IMDb on new films. When OMDb knows a film's IMDb ID but has no rating, the rating is read from IMDb's own daily ratings file (about 9 MB, downloaded at most once a day into `.imdb_cache/`; the last copy is used if a download fails). `--no-imdb-dataset` turns this off.
+- **Screening listings** — cinema listings like *Gone with the Wind (2026 Event)* or *Dr Seuss' How The Grinch Stole Christmas (2000): 25th Anniversary* find the original film. The title as written is always searched first; only a source that can't find it is retried with the plain film title (see [Screening titles](#screening-titles)).
+- **Same title, same year** — when two films share a title *and* a year, `--manual`'s year prompt lists them with their directors so you can pick one. The pick is saved in an `IMDbID` column, so later runs fetch the same film.
+- **Typo spotting** — when Gemini finds a film whose title is a few characters off from the row's (*The Strangers: Chapters 3* → *Chapter 3*), the run log lists it, and `--manual` offers to rename the row.
+- **Scriptable** — `--answers answers.csv` supplies years, IMDb IDs, renames and scores without prompting, and `--movie` can be repeated to run just a few titles.
 - **Data safety** — existing cell values are never overwritten by a missing result, and they still count in the composite when a source returns nothing this run. The workbook is only saved once, at the end of a run, so an interrupted run leaves it as it was, and the version being replaced is copied to `backups/` first (the last 5 are kept).
 - **Accurate stability tracking** — `StableWeeks` correctly resets when the composite score shifts by more than ±0.05; the previous value is snapshotted before any writes so the comparison is always against the real old score.
 - **Smart scheduling** — `--smart-update` reads `StableWeeks` to skip movies whose scores haven't changed, reducing network requests on repeat runs. A movie stable for N weeks is not re-fetched for N weeks — except movies with a blank or hand-typed score, which are re-checked every run so a source that adds the film later is picked up. (It reads the *input* workbook — see [Usage](#usage) if you write to a separate `--output`.)
@@ -53,16 +58,20 @@ For every title in a personal Movies.xlsx watchlist, the tool:
 ├── scoring.py                # Data models (RawScores, NormalisedScores), scoring math, year resolution
 ├── excel.py                  # Workbook I/O, header management, Year column, stability tracking
 ├── manual.py                 # Interactive prompts for unknown years and missing scores, review before saving
+├── answers.py                # --answers CSV: scripted years, IMDb IDs, renames and scores
 ├── requirements.txt
 ├── .env.example              # Template for .env (API keys)
 ├── Movies.xlsx               # Watchlist, updated in place (user-provided, not committed)
 ├── backups/                  # Last 5 versions of the workbook (generated, not committed)
 ├── .gemini_cache.json        # Cached Gemini answers (generated, not committed)
+├── .imdb_cache/              # IMDb's daily ratings file (generated, not committed)
 ├── scraper/
 │   ├── http.py               # Shared HTTP retry util, RateLimiter, slugify(), title/year matching
 │   ├── omdb_client.py        # OMDb API client — Metascore + IMDB rating + release year
 │   ├── metacritic_scraper.py # Scrapes critic review count + Metascore (curl_cffi, Cloudflare-safe)
 │   ├── letterboxd_scraper.py # Scrapes average community rating
+│   ├── imdb_ratings.py       # IMDb's daily ratings dataset, for ratings OMDb lacks
+│   ├── titles.py             # Plain film titles for decorated screening listings
 │   └── gemini_resolver.py    # Gemini + Google Search slug/ID lookup, answer cache (optional)
 └── tests/
     ├── test_omdb_client.py
@@ -79,7 +88,8 @@ For every title in a personal Movies.xlsx watchlist, the tool:
     ├── test_year_disambiguation.py       # Year matching, auto-fill, and manual year prompts
     ├── test_open_output.py               # Auto-open, --no-open, locked-output guards, backups
     ├── test_gemini_validation.py         # Gemini IDs/slugs rejected unless title + year match
-    └── test_gemini_resolver.py           # Prompt, cache, model fallback, OMDb search, targeted retries
+    ├── test_gemini_resolver.py           # Prompt, cache, model fallback, OMDb search, targeted retries
+    └── test_run_improvements.py          # IMDb dataset, screening titles, typos, same-year picks, --answers
 ```
 
 ---
@@ -176,7 +186,7 @@ Missing scores are dropped from both numerator and denominator, not substituted 
 python3 --version
 
 # Create and activate a project virtual environment
-python3 -m venv .venv-movie-score
+python3 -m venv --upgrade-deps .venv-movie-score   # --upgrade-deps installs the latest pip
 source .venv-movie-score/bin/activate        # macOS / Linux
 # .venv-movie-score\Scripts\Activate.ps1    # Windows PowerShell
 
@@ -214,8 +224,9 @@ The application loads `.env` automatically. You can also set these via environme
 # Update all movies
 python update_scores.py
 
-# Process a single movie
+# Process a single movie (repeat --movie for several)
 python update_scores.py --movie "Boogie Nights"
+python update_scores.py --movie "Ray Gunn" --movie "Josephine"
 
 # Test with a random sample of 10
 python update_scores.py --limit 10
@@ -234,6 +245,9 @@ python update_scores.py --output Movies_updated.xlsx
 
 # Ask for unknown release years and missing values
 python update_scores.py --manual
+
+# Answer those questions from a file instead (for scripts)
+python update_scores.py --answers answers.csv
 
 # Adjust request delay (default 1.0s between sources)
 python update_scores.py --delay 2.0
@@ -258,7 +272,7 @@ Movies with a blank score, or a score you typed in (listed in `Manual`), are nev
 | --output PATH | same as --input | Path for the output workbook (default: update the input in place) |
 | --api-key KEY | — | OMDb API key (overrides OMDB_API_KEY env var) |
 | --limit N | — | Pick N movies at random |
-| --movie TITLE | — | Process a single movie by exact title |
+| --movie TITLE | — | Process only this movie, by exact title. Repeat for several |
 | --delay SECS | 1.0 | Seconds between requests to each source |
 | --verbose | off | Enable debug-level logging |
 | --smart-update | off | Skip recently-stable movies |
@@ -267,6 +281,8 @@ Movies with a blank score, or a score you typed in (listed in `Manual`), are nev
 | --random | off | Process movies in random order |
 | --no-rate-limit | off | Disable the adaptive per-domain rate limiter (use the fixed `--delay` only) |
 | --no-open | off | Don't open the output workbook when the run finishes |
+| --answers CSV | — | Answer `--manual`'s questions from a file (see [Scripted answers](#scripted-answers)) |
+| --no-imdb-dataset | off | Don't fill missing IMDb ratings from IMDb's daily ratings dataset |
 
 ---
 
@@ -302,6 +318,7 @@ Leave Year blank and the script fills it in for you (see **Output columns**) —
 | Manual | Scores in this row you typed in with `--manual` (e.g. `IMDB, Letterboxd`). Cleared per score once a source supplies it |
 | SkippedOn | ISO date you last left one of this row's scores blank at a `--manual` prompt. Cleared once the row has no blank scores |
 | SkipWeeks | Times running you've left it blank. With `--smart-update`, the row isn't asked about again until this many weeks after `SkippedOn` |
+| IMDbID | Optional. Pins the row to one IMDb title (`tt1234567`) when several films share its title and year. Added the first time you pick one at the year prompt (or set one with `--answers`). Clear the cell to unpin |
 
 If a source returns nothing for a score this run, the value already in the cell is kept and used in the `st.*` and `TRUE` calculations. To clear a wrong value, delete the cell (and its entry in `Manual`).
 
@@ -356,7 +373,102 @@ Press Enter to skip a field; the cell stays blank, and under `--smart-update` th
 
   A number re-asks that movie from scratch. `d` drops every score typed this run; fetched scores and corrected titles are still saved. The review is skipped when nothing was typed, and after Ctrl-C, which saves straight away.
 
+### Same title, same year
+
+If two films share the title *and* the year you enter, the year can't tell them apart, so they're listed with their directors:
+
+```
+  Pluto [2/5 · 3 left]
+    found: Metacritic — · Letterboxd 2026 · OMDb 2023
+    Release year: 2026
+    2 films called 'Pluto' came out in 2026:
+      1. Pluto — Jane Doe (tt0000001)
+      2. Pluto — John Roe (tt0000002)
+    Which one? (number, Enter to leave it to the sources): 2
+```
+
+The pick is saved in the `IMDbID` column, and OMDb and Letterboxd are read for that exact film on every later run. Metacritic has no IMDb lookup, so it still matches by title and year. Directors are only shown when the year isn't enough.
+
+### Possible typos
+
+When Gemini finds a film whose title is a few characters off from the row's, it isn't used for scores, because it might be a different film. Instead it's listed at the end of the run log, and `--manual` asks before the score prompts:
+
+```
+  ── Possible title typos: 1 ──
+  The Strangers: Chapters 3  →  The Strangers: Chapter 3
+    Rename? (y/N): y
+```
+
+Saying yes renames the row and fetches it again, the same as typing `t` at a prompt. Only differences of a couple of characters count, so a missing or extra word isn't offered.
+
 To fix a typed score after it has been saved, type over the cell in the workbook, or delete it (and its entry in `Manual`) to be asked again.
+
+### Scripted answers
+
+`--answers answers.csv` answers the same questions from a file, for scheduled or scripted runs. One answer per line, under a `title,field,value` header:
+
+```csv
+title,field,value
+Josephine,year,2026
+Josephine,imdb,8.0
+Ray Gunn,metacritic,73
+Ray Gunn,reviews,22
+Pluto,imdb_id,tt36580813
+The Strangers: Chapters 3,title,The Strangers: Chapter 3
+```
+
+| Field | Value |
+|-------|-------|
+| `year` | Release year, as at the year prompt |
+| `imdb_id` | Pin the row to one IMDb title (written to `IMDbID`) |
+| `title` | Rename the row. Other lines can use the old or new name |
+| `metacritic` | Metascore, 0–100 |
+| `reviews` | Critic review count |
+| `letterboxd` | Letterboxd rating, 0.0–5.0 |
+| `imdb` | IMDb rating, 0.0–10.0 |
+
+- Scores are tagged in `Manual` like typed ones, and a source that has the score this run wins over the file.
+- Movies in the file are always fetched, even when `--smart-update` would skip them.
+- The whole file is checked before anything is fetched. Every bad line is reported and the run stops, so a typo can't half-apply.
+- A rename onto a title already in the workbook stops the run too, so answers can't land on the wrong row. A rename that was already applied on an earlier run is skipped quietly, so the same file can be reused.
+- With `--manual` as well, you're then asked only about what's still blank.
+
+Titles that aren't in the workbook, or aren't among the `--movie` titles, are listed as warnings and ignored.
+
+---
+
+## IMDb ratings dataset
+
+OMDb is often weeks behind IMDb on new releases: it knows the film's IMDb ID but reports no rating. For those movies the rating is read from [IMDb's daily ratings file](https://developer.imdb.com/non-commercial-datasets/) (`title.ratings.tsv.gz`, about 9 MB), which IMDb publishes for personal, non-commercial use.
+
+- **Only when needed.** The file is only used when OMDb found a film but had no rating. If every movie in the run has an OMDb rating, nothing is downloaded or read.
+- **At most once every 24 hours.** It's saved to `.imdb_cache/` next to the workbook and reused until it's a day old, counted from the last download. A run downloads it at most once, however many times it looks up ratings.
+- **Failures don't stop the run.** If a download fails, the previous copy is used. With no copy at all, the rating stays blank as before.
+- **Cost:** about 3 seconds to download, and about a second to read for a run's missing ratings.
+
+A rating from the file counts as scraped: it replaces a score you typed and clears the `Manual` tag. Because the copy can be up to a day old, a film rated on IMDb for the first time today may not appear until the next day. `--no-imdb-dataset` turns this off.
+
+---
+
+## Screening titles
+
+Cinema listings often decorate a film's title. When a source can't find the title as written, the run tries the plain film title for that source only:
+
+| Listing | Also searched as |
+|---------|------------------|
+| Gone with the Wind (2026 Event) | Gone with the Wind |
+| Jaws - 50th Anniversary | Jaws |
+| Alien (Director's Cut) | Alien |
+| Dr Seuss' How The Grinch Stole Christmas (2000): 25th Anniversary | Dr Seuss' How The Grinch Stole Christmas, then How The Grinch Stole Christmas — both checked against 2000 |
+
+Titles that really contain one of these words are safe:
+
+- **The title as written is always searched first.** *The Anniversary Party* or *The Event* are found under their own names, and no variant is ever tried for them.
+- **Words are only removed from the end of the title, after a separator** (`: `, ` - `) **or inside brackets.** A title that's only the word (*Encore*, *Anniversary*), or has it as part of the name (*MET Opera: Cinderella Encore*), produces no variant.
+- **Credits are only dropped when the year is known.** *Lee Cronin's The Mummy* → *The Mummy* is only searched with the year (from the `Year` column, a `(2000)` in the listing, or the sources that did find it). The usual year check then rules out the 1999 film. A credit is kept when only one word would remain (*Ocean's Eleven*).
+- Each match is logged (`OMDb: found 'Gone with the Wind (2026 Event)' as 'Gone with the Wind' (1939)`), and the year check still applies.
+
+Recognised decorations: *Nth Anniversary* (Edition/Re-release/Screening/Event), *Re-release*, *Re-issue*, *(YYYY) Event*, *Special/Fan Event*, *Encore*, *Screening*, *(4K) Remastered/Restoration/Restored*, *IMAX*, *3D*, *Sing-along*, *Director's Cut*, *Extended Edition/Cut*, and a bare *(YYYY)*.
 
 ---
 
@@ -401,7 +513,9 @@ To enable, set `GEMINI_API_KEY` or pass `--gemini-key` on the CLI. To turn it of
 | Results saved to `Movies_<timestamp>.xlsx` instead | The workbook was opened in Excel during the run. Close it and copy the timestamped file over `Movies.xlsx` |
 | `GeminiResolver: … API key not valid` | `GEMINI_API_KEY` in `.env` is still the `your_gemini_key_here` placeholder or is wrong. Set a real key, or remove the line to turn Gemini off |
 | Letterboxd can't find a movie the other sources have | Check the row's `Year` — a search result from a different year is rejected (more than 2 years off). Rows named for a screening (`… 10th Anniversary Remastered`, `2026 Cat Video Fest`) may need the film's own title |
-| A movie's title has a typo | Type `t` at one of its `--manual` score prompts and enter the correct title, or fix the cell in the workbook and run again |
+| A movie's title has a typo | Check the end of the run log for `Possible title typos`. Accept the rename at `--manual`'s prompt, type `t` at one of its score prompts, add a `title` line to `--answers`, or fix the cell in the workbook |
+| A movie's scores come from the wrong one of two same-year films | Put the right film's IMDb ID (`tt…`) in the `IMDbID` column, or add an `imdb_id` line to `--answers`. The year prompt only offers the list when the sources disagree about the year |
+| A new release has no IMDb rating | OMDb hasn't caught up yet, and IMDb's daily dataset is used instead. If it's still blank, the film has no IMDb rating yet, or OMDb didn't find it (check the `OMDb:` lines in the log) |
 | A score you typed in is wrong, or you want to be asked again | During the run, type `b` to go back a field, or redo the movie from the review list. After it's saved: delete the cell (and its entry in the `Manual` column) in the workbook you feed back in; the next `--manual` run asks for it. For a score you left blank at the prompt, run `--manual` without `--smart-update`, or clear the row's `SkippedOn` cell |
 | A Gemini answer looks wrong or stale | Delete `.gemini_cache.json` to clear cached answers (they also expire after 30 days) |
 | IMDB rating differs slightly from imdb.com | OMDb's copy of IMDb ratings lags a few days, most noticeably for new releases still gaining votes. The film is right; the number catches up |

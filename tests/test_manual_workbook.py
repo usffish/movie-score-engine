@@ -9,7 +9,8 @@ Covers:
   one and clears it
 - a movie left blank at the prompt waits SkipWeeks weeks under smart-update
 - typed/existing scores count in the composite
-- smart-update always re-checks rows with a blank or typed score
+- rows with a blank or typed score back off like stable rows until those
+  gaps change
 - Table1 grows to cover added columns (header names + autoFilter)
 """
 
@@ -27,8 +28,10 @@ from excel import (
     ensure_headers,
     extend_table_to_stability_cols,
     get_header_map,
+    read_gap_state,
     read_manual_fields,
     should_update,
+    update_stability,
     write_manual_fields,
 )
 from manual import apply_manual_entry, prompt_failed_movie, prompt_missing_scores
@@ -163,13 +166,155 @@ class TestSmartUpdateRechecks(unittest.TestCase):
         ws, hm = self._row("A", 70, 3.5, 7.0, 0.6, "2026-09-20", 4, None)
         self.assertFalse(should_update(ws, 2, hm, self.TODAY))
 
-    def test_blank_score_rechecked_even_after_previous_runs(self):
-        ws, hm = self._row("A", None, 3.5, 7.0, 0.6, "2026-09-20", 4, None)
+    def test_movie_updated_today_is_skipped(self):
+        ws, hm = self._row("A", 70, 3.5, 7.0, 0.6, self.TODAY.isoformat(), 0, None)
+        self.assertFalse(should_update(ws, 2, hm, self.TODAY))
+
+    def test_blank_score_updated_today_is_skipped(self):
+        ws, hm = self._row("A", None, 3.5, 7.0, 0.6, self.TODAY.isoformat(), 0, "IMDB")
+        self.assertFalse(should_update(ws, 2, hm, self.TODAY))
+
+    def test_new_movie_is_updated(self):
+        ws, hm = self._row("A", None, None, None, None, None, None, None)
         self.assertTrue(should_update(ws, 2, hm, self.TODAY))
 
-    def test_typed_score_rechecked(self):
-        ws, hm = self._row("A", 70, 3.5, 7.0, 0.6, "2026-09-20", 4, "IMDB")
+    def test_unstable_movie_updated_yesterday_is_updated(self):
+        ws, hm = self._row("A", 70, 3.5, 7.0, 0.6, "2026-09-22", 0, None)
         self.assertTrue(should_update(ws, 2, hm, self.TODAY))
+
+    def test_stable_blank_score_is_skipped(self):
+        ws, hm = self._row("A", None, 3.5, 7.0, 0.6, "2026-09-20", 4, None)
+        self.assertFalse(should_update(ws, 2, hm, self.TODAY))
+
+    def test_stable_typed_score_is_skipped(self):
+        ws, hm = self._row("A", 70, 3.5, 7.0, 0.6, "2026-09-20", 4, "IMDB")
+        self.assertFalse(should_update(ws, 2, hm, self.TODAY))
+
+    def test_blank_score_rechecked_once_wait_is_up(self):
+        ws, hm = self._row("A", None, 3.5, 7.0, 0.6, "2026-08-01", 4, None)
+        self.assertTrue(should_update(ws, 2, hm, self.TODAY))
+
+
+class TestNewMovieRecalculates(unittest.TestCase):
+    """A smart-update run that adds a movie or changes a score rewrites every row's TRUE."""
+
+    DATA = {
+        "Alpha": scores("Alpha", 70, 7.0, 20, 3.5, year=2026),
+        "Beta": scores("Beta", 80, 8.0, 30, 4.0, year=2026),
+        "Gamma": scores("Gamma", 40, 5.0, 25, 2.0, year=2026),
+    }
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.book = Path(self._tmp.name) / "Movies.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Movies", "Year"])
+        ws.append(["Alpha", 2026])
+        ws.append(["Beta", 2026])
+        wb.save(self.book)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run(self):
+        from update_scores import update_workbook
+
+        fetched = []
+
+        def fetch_all(movies, api_key, delay=0.0, verbose=False, resolver=None,
+                      rate_limiter=None, years=None, **kwargs):
+            fetched.extend(movies)
+            return [self.DATA[m] for m in movies], []
+
+        with patch("update_scores.fetch_all", side_effect=fetch_all):
+            update_workbook(self.book, self.book, api_key="k", delay=0.0, smart_update=True)
+        ws = openpyxl.load_workbook(self.book).active
+        hm = get_header_map(ws)
+        rows = {ws.cell(r, hm["Movies"]).value: r for r in range(2, ws.max_row + 1)}
+        cell = lambda title, col: ws.cell(rows[title], hm[col]).value
+        return fetched, cell
+
+    def _add_gamma(self):
+        wb = openpyxl.load_workbook(self.book)
+        wb.active.append(["Gamma", 2026])
+        wb.save(self.book)
+
+    def test_rerun_fetches_only_the_new_movie_and_recalculates_the_rest(self):
+        _, cell = self._run()
+        true_before = cell("Alpha", "TRUE")
+        stable_before = cell("Alpha", "StableWeeks")
+
+        self._add_gamma()
+        fetched, cell = self._run()
+        self.assertEqual(fetched, ["Gamma"])
+        self.assertIsNotNone(cell("Gamma", "TRUE"))
+        self.assertNotEqual(cell("Alpha", "TRUE"), true_before)   # new min/max
+        self.assertEqual(cell("Alpha", "StableWeeks"), stable_before)
+
+    def test_changed_score_recalculates_the_rest(self):
+        self._add_gamma()
+        _, cell = self._run()
+        true_before = cell("Gamma", "TRUE")
+        wb = openpyxl.load_workbook(self.book)
+        hm = get_header_map(wb.active)
+        wb.active.cell(2, hm["LastUpdated"]).value = "2000-01-01"   # Alpha due again
+        wb.save(self.book)
+
+        # Alpha drops below Gamma, so Gamma is no longer the column minimum.
+        self.DATA = dict(self.DATA, Alpha=scores("Alpha", 20, 3.0, 20, 1.0, year=2026))
+        fetched, cell = self._run()
+        self.assertEqual(fetched, ["Alpha"])
+        self.assertNotEqual(cell("Gamma", "TRUE"), true_before)
+
+    def test_rerun_without_new_movies_leaves_true_alone(self):
+        _, cell = self._run()
+        true_before = cell("Alpha", "TRUE")
+        fetched, cell = self._run()
+        self.assertEqual(fetched, [])
+        self.assertEqual(cell("Alpha", "TRUE"), true_before)
+
+
+class TestGapStability(unittest.TestCase):
+
+    HEADERS = ["Movies", "Metacritic", "Reviews", "Letterboxd", "IMDB", "TRUE",
+               "LastUpdated", "StableWeeks", "Manual"]
+    TODAY = date(2026, 9, 23)
+
+    def _run(self, before, change=None):
+        """Apply *change* to the row, then update stability; return StableWeeks."""
+        _, ws = _sheet([self.HEADERS, before])
+        hm = get_header_map(ws)
+        prev_gaps = read_gap_state(ws, 2, hm)
+        for col, value in (change or {}).items():
+            ws.cell(2, hm[col]).value = value
+        update_stability(
+            ws, 2, hm, 0.6, 0.6, self.TODAY,
+            gaps_changed=read_gap_state(ws, 2, hm) != prev_gaps,
+        )
+        return ws.cell(2, hm["StableWeeks"]).value
+
+    def test_unchanged_blank_counts_as_stable(self):
+        self.assertEqual(self._run(["A", None, None, 3.5, 7.0, 0.6, "2026-09-16", 2, None]), 3)
+
+    def test_unchanged_typed_score_counts_as_stable(self):
+        self.assertEqual(self._run(["A", 70, 10, 3.5, 7.0, 0.6, "2026-09-16", 2, "IMDB"]), 3)
+
+    def test_filled_blank_resets(self):
+        row = ["A", None, None, 3.5, 7.0, 0.6, "2026-09-16", 2, None]
+        self.assertEqual(self._run(row, {"Metacritic": 70}), 0)
+
+    def test_changed_typed_score_resets(self):
+        row = ["A", 70, 10, 3.5, 7.0, 0.6, "2026-09-16", 2, "IMDB"]
+        self.assertEqual(self._run(row, {"IMDB": 7.5}), 0)
+
+    def test_typed_score_replaced_by_scraped_resets(self):
+        row = ["A", 70, 10, 3.5, 7.0, 0.6, "2026-09-16", 2, "IMDB"]
+        self.assertEqual(self._run(row, {"Manual": None}), 0)
+
+    def test_scraped_score_change_left_to_composite(self):
+        row = ["A", 70, 10, 3.5, 7.0, 0.6, "2026-09-16", 2, None]
+        self.assertEqual(self._run(row, {"IMDB": 7.1}), 3)
 
 
 class TestTableGrowth(unittest.TestCase):
@@ -224,7 +369,7 @@ class TestManualAcrossRuns(unittest.TestCase):
         from update_scores import update_workbook
 
         def fetch_all(movies, api_key, delay=0.0, verbose=False, resolver=None,
-                      rate_limiter=None, years=None):
+                      rate_limiter=None, years=None, **kwargs):
             data = {
                 "Alpha": scores("Alpha", 70, imdb_alpha, 20, 3.5, year=2026),
                 "Beta": scores("Beta", 80, 8.0, 30, 4.0, year=2026),
@@ -277,6 +422,12 @@ class TestManualAcrossRuns(unittest.TestCase):
         ws.cell(row, hm[col]).value = value
         wb.save(self.book)
 
+    def _week_passes(self):
+        """Age SkippedOn and LastUpdated as if a week went by since the last run."""
+        week_ago = (date.today() - timedelta(days=7)).isoformat()
+        self._set_alpha("SkippedOn", week_ago)
+        self._set_alpha("LastUpdated", week_ago)
+
     def test_skipped_movie_waits_like_a_stable_one(self):
         prompts, cell = self._run(imdb_alpha=None, inputs=[""], smart_update=True)
         self.assertEqual(prompts, ["IMDB rating (0.0-10.0):"])
@@ -288,16 +439,17 @@ class TestManualAcrossRuns(unittest.TestCase):
         self.assertEqual(prompts, [])            # left blank this week: not asked
         self.assertEqual(cell("SkipWeeks"), 1)
 
-        self._set_alpha("SkippedOn", (date.today() - timedelta(days=7)).isoformat())
+        self._week_passes()
         prompts, cell = self._run(imdb_alpha=None, inputs=[""], smart_update=True)
         self.assertEqual(prompts, ["IMDB rating (0.0-10.0):"])   # a week on: asked again
         self.assertEqual(cell("SkippedOn"), date.today().isoformat())
         self.assertEqual(cell("SkipWeeks"), 2)                     # next wait is two weeks
 
-        self._set_alpha("SkippedOn", (date.today() - timedelta(days=7)).isoformat())
+        self._week_passes()
         prompts, cell = self._run(imdb_alpha=None, inputs=[], smart_update=True)
         self.assertEqual(prompts, [])
 
+        self._set_alpha("LastUpdated", "2000-01-01")    # fetch wait is up
         prompts, cell = self._run(imdb_alpha=7.4, inputs=[], smart_update=True)
         self.assertEqual(prompts, [])
         self.assertEqual(cell("IMDB"), 7.4)      # the source has it now
@@ -306,7 +458,7 @@ class TestManualAcrossRuns(unittest.TestCase):
 
     def test_typed_score_ends_the_wait(self):
         self._run(imdb_alpha=None, inputs=[""], smart_update=True)
-        self._set_alpha("SkippedOn", (date.today() - timedelta(days=7)).isoformat())
+        self._week_passes()
         prompts, cell = self._run(imdb_alpha=None, inputs=["7.0"], smart_update=True)
         self.assertEqual(cell("IMDB"), 7.0)
         self.assertIsNone(cell("SkippedOn"))
@@ -335,7 +487,7 @@ class TestTitleFix(unittest.TestCase):
             from update_scores import update_workbook
 
             def fetch_all(movies, api_key, delay=0.0, verbose=False, resolver=None,
-                          rate_limiter=None, years=None):
+                          rate_limiter=None, years=None, **kwargs):
                 data = {
                     "Alpha": scores("Alpha", 70, None, 20, 3.5, year=2026),
                     "Beta": scores("Beta", 80, 8.0, 30, 4.0, year=2026),

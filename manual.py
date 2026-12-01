@@ -233,12 +233,38 @@ def prompt_failed_movie(
     return result
 
 
-def prompt_unknown_years(raw_scores: list[RawScores]) -> tuple[dict, bool]:
+def _pick_film(title: str, year: int, films: list) -> Optional[str]:
+    """
+    Several films called *title* came out in *year*: list them with their
+    directors and return the IMDb ID of the one picked (None to skip).
+    """
+    print(f"    {len(films)} films called '{title}' came out in {year}:")
+    for n, film in enumerate(films, start=1):
+        director = film.get("director") or "director unknown"
+        print(f"      {n}. {film.get('title') or title} — {director} ({film['imdb_id']})")
+    choice = _prompt_int_in_range(
+        "    Which one? (number, Enter to leave it to the sources): ",
+        1, len(films), "choice",
+    )
+    return films[choice - 1]["imdb_id"] if choice is not None else None
+
+
+def prompt_unknown_years(
+    raw_scores: list[RawScores],
+    candidates_for=None,
+    pins: Optional[dict] = None,
+) -> tuple[dict, bool]:
     """
     Ask for the release year of every movie whose year is unknown — the
     sources disagreed about which film it is, or none reported a year.
 
     Shows what each source matched as a hint.  Blank input skips a movie.
+
+    *candidates_for*, when given, is called as candidates_for(title, year)
+    after a year is entered and returns the films with that title from that
+    year (see omdb_client.find_films_in_year).  When there are two or more,
+    the year can't tell them apart, so they're listed with their directors
+    and the one picked is stored in *pins* as title -> IMDb ID.
 
     Returns:
         (years, interrupted) where years maps title -> entered year, and
@@ -259,13 +285,52 @@ def prompt_unknown_years(raw_scores: list[RawScores]) -> tuple[dict, bool]:
         print(f"    found: {format_source_years(raw.source_years)}")
         try:
             year = _prompt_int_in_range("    Release year: ", 1870, 2100, "year")
+            if year is not None:
+                years[raw.title] = year
+                films = []
+                if candidates_for is not None:
+                    try:
+                        films = candidates_for(raw.title, year) or []
+                    except Exception as exc:  # a lookup failure shouldn't end the prompts
+                        logger.warning("Couldn't list films called '%s' from %s: %s",
+                                       raw.title, year, exc)
+                if len(films) >= 2:
+                    imdb_id = _pick_film(raw.title, year, films)
+                    if imdb_id and pins is not None:
+                        pins[raw.title] = imdb_id
         except KeyboardInterrupt:
             print(f"\n  Year entry stopped — keeping {len(years)} year(s) entered.\n")
             return years, True
-        if year is not None:
-            years[raw.title] = year
 
     return years, False
+
+
+def prompt_title_fixes(suggestions: dict) -> tuple[dict, bool]:
+    """
+    Offer to rename movies whose title looks like a typo of a film a source
+    found, e.g. 'The Strangers: Chapters 3' -> 'The Strangers: Chapter 3'.
+
+    *suggestions* maps the workbook title to the suggested one.
+
+    Returns:
+        (accepted, interrupted) where accepted maps old -> new title for each
+        rename the user said yes to.
+    """
+    accepted: dict = {}
+    if not suggestions:
+        return accepted, False
+
+    print(f"\n  ── Possible title typos: {len(suggestions)} ──")
+    print("  A source found a film with a very similar name. Rename the row to it?\n")
+    for old, new in suggestions.items():
+        print(f"  {old}  →  {new}")
+        try:
+            answer = _prompt_value("    Rename? (y/N): ", str, "answer")
+        except KeyboardInterrupt:
+            return accepted, True
+        if answer and answer.lower() in ("y", "yes"):
+            accepted[old] = new
+    return accepted, False
 
 
 def _manual_matches_existing(new: RawScores, prev: RawScores) -> bool:

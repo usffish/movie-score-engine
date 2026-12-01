@@ -209,6 +209,41 @@ def _search_imdb_id(title: str, year: Optional[int], api_key: str,
     return None
 
 
+def find_films_in_year(title: str, year: int, api_key: str, rate_limiter=None) -> list[dict]:
+    """
+    List the films titled *title* released in exactly *year*, with their
+    directors, when there are two or more of them, i.e. when the year alone
+    can't tell them apart. Returns [] otherwise.
+
+    Each item: {"imdb_id", "title", "year", "director"} (director None when unknown).
+    """
+    data = _fetch(_OMDB_URL, {"s": title, "y": year, "type": "movie", "apikey": api_key},
+                  rate_limiter=rate_limiter, domain="omdbapi.com")
+    if not data or data.get("Response") == "False":
+        return []
+
+    matches = [
+        item for item in data.get("Search") or []
+        if item.get("imdbID") and titles_match(item.get("Title"), title)
+        and _parse_year(item.get("Year")) == year
+    ]
+    if len(matches) < 2:
+        return []
+
+    films = []
+    for item in matches:
+        details = _fetch(_OMDB_URL, {"i": item["imdbID"], "apikey": api_key},
+                         rate_limiter=rate_limiter, domain="omdbapi.com") or {}
+        director = details.get("Director")
+        films.append({
+            "imdb_id": item["imdbID"],
+            "title": item.get("Title"),
+            "year": year,
+            "director": director if director and director != "N/A" else None,
+        })
+    return films
+
+
 def get_omdb_data_with_id(api_key: str, imdb_id: Optional[str], rate_limiter=None) -> dict:
     """
     Fetch OMDb data using a pre-resolved IMDb ID.

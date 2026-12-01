@@ -65,3 +65,6 @@ coverage.xml
 .Spotlight-V100
 .Trashes
 ehthumbs.db
+
+# IMDb daily ratings dataset (downloaded at most once a day)
+.imdb_cache/

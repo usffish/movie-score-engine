@@ -330,6 +330,27 @@ def get_letterboxd_data(title: str, year: Optional[int] = None, resolver=None,
     return result
 
 
+def get_letterboxd_data_with_imdb_id(imdb_id: Optional[str], rate_limiter=None) -> dict:
+    """
+    Fetch Letterboxd data for the film with IMDb ID *imdb_id*, for a movie
+    pinned to one film (the workbook's IMDbID column). Same keys as
+    get_letterboxd_data; url is None when Letterboxd doesn't know the ID.
+    """
+    result = {"rating": None, "rating_count": None, "url": None, "year": None}
+    if not imdb_id:
+        return result
+    soup = _fetch(_IMDB_URL.format(imdb_id=imdb_id), rate_limiter=rate_limiter,
+                  domain="letterboxd.com")
+    url = _canonical_film_url(soup) if soup is not None else None
+    if url is None:
+        return result
+    result["url"] = url
+    result["rating"] = _parse_rating_from_soup(soup)
+    result["rating_count"] = _parse_review_count_from_soup(soup)
+    result["year"] = _parse_year_from_soup(soup)
+    return result
+
+
 def get_letterboxd_data_with_slug(slug: Optional[str], rate_limiter=None) -> dict:
     """
     Fetch Letterboxd data using a pre-resolved slug.

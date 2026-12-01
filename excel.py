@@ -5,6 +5,7 @@ Workbook I/O, header management, and stability-tracking helpers.
 """
 
 import logging
+import re
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -24,7 +25,7 @@ EXPECTED_HEADERS = [
 
 # Column listing which scores in a row were typed in with --manual rather than
 # scraped, e.g. "IMDB, Letterboxd".  A scraped value replaces a typed one and
-# clears it from this list; smart-update always re-checks rows listed here.
+# clears it from this list.
 MANUAL_COLUMN = "Manual"
 
 # Raw-score field behind each column a manual entry can fill.
@@ -34,6 +35,11 @@ MANUAL_FIELDS = {
     "Letterboxd": "letterboxd_rating",
     "IMDB": "imdb_rating",
 }
+
+# Optional column pinning a row to one IMDb title (tt1234567), for titles
+# where several films share a name and a release year.  Only added to the
+# workbook the first time a film is picked, then read on every run.
+IMDB_ID_COLUMN = "IMDbID"
 
 _TABLE_NAME = "Table1"
 _TABLE_CORE_COLS = [
@@ -164,7 +170,7 @@ def extend_table_to_stability_cols(ws) -> None:
         return
 
     header_map = get_header_map(ws)
-    managed = [header_map[h] for h in EXPECTED_HEADERS if h in header_map]
+    managed = [header_map[h] for h in EXPECTED_HEADERS + [IMDB_ID_COLUMN] if h in header_map]
     if not managed:
         return
 
@@ -275,26 +281,57 @@ def read_years(ws, header_map: dict, movie_rows: list) -> dict:
     return years
 
 
-def _has_missing_scores(ws, ws_row: int, header_map: dict) -> bool:
-    """
-    Return True if any core score column is blank, or any score in the row
-    was typed in by hand (listed in the Manual column).
+_IMDB_ID_RE = re.compile(r"^tt\d{7,}$")
 
-    Either way a source hasn't supplied that score yet, and it may add the
-    film later — so the row is re-checked on every smart-update run instead
-    of being skipped as "stable".
-    """
-    if read_manual_fields(ws, ws_row, header_map):
-        return True
 
-    core_cols = ["Metacritic", "Letterboxd", "IMDB", "TRUE"]
-    for col_name in core_cols:
+def read_imdb_ids(ws, header_map: dict, movie_rows: list) -> dict:
+    """
+    Return {title: imdb_id} from the optional IMDbID column.  Cells that
+    aren't an IMDb title ID (tt followed by digits) are ignored.
+    """
+    col = header_map.get(IMDB_ID_COLUMN)
+    if col is None:
+        return {}
+    ids = {}
+    for ws_row, title in movie_rows:
+        raw = ws.cell(row=ws_row, column=col).value
+        value = str(raw).strip() if raw is not None else ""
+        if _IMDB_ID_RE.match(value):
+            ids[title] = value
+    return ids
+
+
+def write_imdb_id(ws, ws_row: int, header_map: dict, imdb_id: str) -> None:
+    """Pin a row to *imdb_id*, adding the IMDbID column on first use."""
+    col = header_map.get(IMDB_ID_COLUMN)
+    if col is None:
+        col = ws.max_column + 1
+        ws.cell(row=1, column=col, value=IMDB_ID_COLUMN)
+        header_map[IMDB_ID_COLUMN] = col
+    ws.cell(row=ws_row, column=col, value=imdb_id)
+
+
+def read_gap_state(ws, ws_row: int, header_map: dict) -> tuple:
+    """
+    Return which of the row's scores are blank or hand-typed, and the typed
+    values — one entry per MANUAL_FIELDS column: None when blank, the value
+    when listed in the Manual column, "scraped" otherwise.
+
+    Comparing this before and after a run tells update_stability whether a
+    blank got filled or a typed score changed or was replaced by a scraped one.
+    """
+    manual_fields = read_manual_fields(ws, ws_row, header_map)
+    state = []
+    for col_name in MANUAL_FIELDS:
         col_idx = header_map.get(col_name)
-        if col_idx is None:
-            return True
-        if ws.cell(row=ws_row, column=col_idx).value is None:
-            return True
-    return False
+        value = ws.cell(row=ws_row, column=col_idx).value if col_idx else None
+        if value is None:
+            state.append(None)
+        elif col_name in manual_fields:
+            state.append(value)
+        else:
+            state.append("scraped")
+    return tuple(state)
 
 
 def _read_date_and_weeks(ws, ws_row: int, header_map: dict,
@@ -342,17 +379,22 @@ def should_update(ws, ws_row: int, header_map: dict, today: date) -> bool:
     Return True if this movie should be fetched in a smart-update run.
 
     Rules:
-      1. Any missing core score, or any hand-typed score → always update.
-      2. Never been updated (no LastUpdated) → always update.
+      1. Never been updated (no LastUpdated) → always update.
+      2. Already updated today → skip, so a second run the same day only
+         fetches movies added since (and doesn't inflate StableWeeks).
       3. StableWeeks == 0 → always update.
       4. Otherwise: update only if days since last update >= StableWeeks * 7.
-    """
-    if _has_missing_scores(ws, ws_row, header_map):
-        return True
 
+    Rows with blank or hand-typed scores back off the same way: they count as
+    stable while those gaps stay the same (see update_stability).
+    """
     last_updated, stable_weeks = _read_stability(ws, ws_row, header_map)
 
-    if last_updated is None or stable_weeks == 0:
+    if last_updated is None:
+        return True
+    if last_updated >= today:
+        return False
+    if stable_weeks == 0:
         return True
 
     days_since = (today - last_updated).days
@@ -367,8 +409,8 @@ def should_ask(ws, ws_row: int, header_map: dict, today: date) -> bool:
     The prompts back off the way fetching does: a row whose scores were left
     blank at the prompt N times running (SkipWeeks) isn't asked about again
     until N weeks after the last time (SkippedOn).  StableWeeks itself can't
-    be used — a row with a blank score is re-fetched, and so counted, on
-    every run.
+    be used — it tracks whether the scores changed, not whether the prompt
+    was answered.
     """
     skipped_on, skip_weeks = _read_date_and_weeks(ws, ws_row, header_map, "SkippedOn", "SkipWeeks")
 
@@ -430,12 +472,15 @@ def update_stability(
     prev_composite: Optional[float],
     today: date,
     manual_unchanged: bool = False,
+    gaps_changed: bool = False,
 ) -> None:
     """
     Update LastUpdated and StableWeeks for a row after a successful fetch.
 
     StableWeeks increments by 1 if the new composite is within ±0.05 of the
-    previous value; resets to 0 if it changed more than that.
+    previous value; resets to 0 if it changed more than that, or if
+    *gaps_changed* (a blank score was filled, or a typed one changed or was
+    replaced — compare read_gap_state before and after).
 
     *prev_composite* must be read from the workbook BEFORE the new scores are
     written — the caller is responsible for this ordering.
@@ -445,7 +490,9 @@ def update_stability(
 
     _, prev_stable_weeks = _read_stability(ws, ws_row, header_map)
 
-    if manual_unchanged:
+    if gaps_changed:
+        new_stable_weeks = 0
+    elif manual_unchanged:
         new_stable_weeks = prev_stable_weeks + 1
     elif new_composite is None or prev_composite is None:
         new_stable_weeks = 0

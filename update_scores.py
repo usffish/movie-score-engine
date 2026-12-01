@@ -30,12 +30,14 @@ Output columns added / updated
     TRUE            - composite score (weighted average of the three normalised scores)
     LastUpdated     - ISO date of last successful fetch (YYYY-MM-DD)
     StableWeeks     - consecutive weeks the composite score has been within ±0.05
+                      and no blank or hand-typed score has changed
     SkippedOn       - ISO date a --manual prompt for the row was last left blank
     SkipWeeks       - times running it was left blank; weeks before asking again
 """
 
 import argparse
 import dataclasses
+import difflib
 import logging
 import os
 import random
@@ -59,6 +61,8 @@ from excel import (
     load_workbook_from_path,
     migrate_stability_columns,
     read_existing_scores,
+    read_gap_state,
+    read_imdb_ids,
     read_manual_fields,
     read_prev_composite,
     read_years,
@@ -66,9 +70,11 @@ from excel import (
     should_update,
     update_skip,
     update_stability,
+    write_imdb_id,
     write_manual_fields,
 )
-from manual import apply_manual_entry, has_blank_scores, prompt_unknown_years
+from answers import Answers, AnswersError, load_answers
+from manual import apply_manual_entry, has_blank_scores, prompt_title_fixes, prompt_unknown_years
 from scoring import (
     NormalisedScores,
     RawScores,
@@ -80,11 +86,17 @@ from scoring import (
     format_source_years,
     resolve_year,
 )
-from scraper.http import RateLimiter, titles_match, years_differ
+from scraper.http import RateLimiter, normalise_title, titles_match, years_differ
 from scraper.gemini_resolver import GeminiResolver, ID_KEYS as GEMINI_ID_KEYS
-from scraper.letterboxd_scraper import get_letterboxd_data, get_letterboxd_data_with_slug
+from scraper.imdb_ratings import ImdbRatings
+from scraper.letterboxd_scraper import (
+    get_letterboxd_data,
+    get_letterboxd_data_with_imdb_id,
+    get_letterboxd_data_with_slug,
+)
 from scraper.metacritic_scraper import get_metacritic_data, get_metacritic_data_with_slug
-from scraper.omdb_client import get_omdb_data, get_omdb_data_with_id
+from scraper.omdb_client import find_films_in_year, get_omdb_data, get_omdb_data_with_id
+from scraper.titles import title_variants
 
 load_dotenv()
 
@@ -112,7 +124,12 @@ def _gemini_match_ok(source: str, gemini_id: str, title: str,
     found_title, found_year = result.get("title"), result.get("year")
     if found_title is None:
         return False  # not found, nothing to use
-    if not titles_match(found_title, title):
+    # A screening listed as "Film (2026 Event)" is the film's own page.
+    names = [title] + [
+        v.title for v in title_variants(title)
+        if expected_year is not None or not v.needs_year
+    ]
+    if not any(titles_match(found_title, name) for name in names):
         logger.warning(
             "Gemini: rejected %s '%s' for '%s' — it's '%s' (%s)",
             source, gemini_id, title, found_title, found_year,
@@ -127,6 +144,87 @@ def _gemini_match_ok(source: str, gemini_id: str, title: str,
     return True
 
 
+def _looks_like_typo(asked: str, found: str) -> bool:
+    """
+    True when *found* differs from *asked* by a few characters, like a typo
+    ("Chapters 3" / "Chapter 3"): at most 2, or 1 per 10 characters for
+    long titles.  A dropped or added word is a different name, not a typo.
+    """
+    a, b = normalise_title(asked), normalise_title(found)
+    if a == b:
+        return False
+    changed = sum(
+        max(i2 - i1, j2 - j1)
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b).get_opcodes()
+        if tag != "equal"
+    )
+    return changed <= max(2, min(len(a), len(b)) // 10)
+
+
+def _title_year_hint(title: str) -> Optional[int]:
+    """The release year written in a listing like 'Film (2000): 25th Anniversary'."""
+    return next((v.year_hint for v in title_variants(title) if v.year_hint), None)
+
+
+def _try_title_variants(title, year, omdb, mc, lb, api_key, rate_limiter, delay):
+    """
+    For each source that couldn't find *title*, try the plain film title of
+    a decorated screening listing ("Gone with the Wind (2026 Event)" ->
+    "Gone with the Wind").  The title as written was already tried, so films
+    whose real name contains such a word are unaffected.  Returns the
+    (omdb, mc, lb) results, with any found under a shorter title swapped in.
+    """
+    missing = {
+        name for name, found in (
+            ("OMDb", omdb.get("imdb_id")),
+            ("Metacritic", mc.get("url")),
+            ("Letterboxd", lb.get("url")),
+        ) if not found
+    }
+    variants = title_variants(title) if missing else []
+    if not variants:
+        return omdb, mc, lb
+
+    # Year the sources that did find it agree on, to check shorter titles against.
+    agreed = resolve_year(None, {
+        "OMDb": omdb.get("year"), "Metacritic": mc.get("year"), "Letterboxd": lb.get("year"),
+    })
+
+    def found_as(source, variant, variant_year):
+        logger.info("%s: found '%s' as '%s'%s", source, title, variant.title,
+                    f" ({variant_year})" if variant_year else "")
+        missing.discard(source)
+
+    for variant in variants:
+        variant_year = variant.year_hint or year or agreed
+        if variant.needs_year and variant_year is None:
+            continue  # "Lee Cronin's The Mummy" -> "The Mummy" only with a year to check
+        if "OMDb" in missing:
+            result = get_omdb_data(variant.title, api_key, year=variant_year, resolver=None,
+                                   rate_limiter=rate_limiter)
+            time.sleep(delay)
+            if result.get("imdb_id"):
+                omdb = result
+                found_as("OMDb", variant, variant_year)
+        if "Metacritic" in missing:
+            result = get_metacritic_data(variant.title, year=variant_year, resolver=None,
+                                         rate_limiter=rate_limiter)
+            time.sleep(delay)
+            if result.get("url"):
+                mc = result
+                found_as("Metacritic", variant, variant_year)
+        if "Letterboxd" in missing:
+            result = get_letterboxd_data(variant.title, year=variant_year, resolver=None,
+                                         rate_limiter=rate_limiter, imdb_id=omdb.get("imdb_id"))
+            time.sleep(delay)
+            if result.get("url"):
+                lb = result
+                found_as("Letterboxd", variant, variant_year)
+        if not missing:
+            break
+    return omdb, mc, lb
+
+
 def fetch_all(
     movies: list[str],
     api_key: str,
@@ -135,40 +233,72 @@ def fetch_all(
     resolver=None,
     rate_limiter=None,
     years: Optional[dict] = None,
+    imdb_ids: Optional[dict] = None,
+    imdb_ratings=None,
+    typo_suggestions: Optional[dict] = None,
 ) -> tuple[list[RawScores], list[str]]:
     """
     Two-pass fetch: first run all scrapers, then retry failed ones with Gemini-resolved slugs.
 
-    Pass 1: Run all scrapers for all movies (no Gemini).
+    Pass 1: Run all scrapers for all movies (no Gemini).  A source that can't
+            find a decorated screening title ("… (2026 Event)", "…: 25th
+            Anniversary") is retried with the plain film title.
     Pass 2: For movies some source couldn't find at all, ask Gemini (told the
             year) for just those sources' IDs/slugs, verify each answer, and
             retry only those scrapers.  Gemini runs at most once per movie.
+    Then IMDb ratings OMDb didn't have are looked up in IMDb's daily dataset
+    (*imdb_ratings*, an ImdbRatings), by the IMDb ID OMDb matched.
 
     years maps title -> release year (from the optional Year column); a known
-    year disambiguates films that share a title.
+    year disambiguates films that share a title.  imdb_ids maps title -> the
+    IMDb ID the row is pinned to (IMDbID column), for films that share a
+    title and a year.  typo_suggestions, when given, is filled with
+    title -> a near-identical title Gemini found, for likely typos.
 
     Returns:
         (raw_scores: list[RawScores], failed: list[str])
         where failed contains titles of movies that still failed after retry.
     """
     years = years or {}
+    imdb_ids = imdb_ids or {}
     raw_scores = []
     failed = []
     failed_for_retry: dict = {}  # title -> Gemini ID keys for sources that didn't find it
+    found_ids: dict = {}         # title -> IMDb ID OMDb matched, for the IMDb dataset lookup
 
     for title in tqdm(movies, desc="Fetching scores (pass 1)", unit="movie"):
         year = years.get(title)
+        pinned = imdb_ids.get(title)
         logger.info("Fetching: %s%s", title, f" ({year})" if year else "")
         try:
-            omdb = get_omdb_data(title, api_key, year=year, resolver=None, rate_limiter=rate_limiter)
+            omdb = None
+            if pinned:
+                omdb = get_omdb_data_with_id(api_key, pinned, rate_limiter=rate_limiter)
+                if omdb.get("imdb_id") is None:
+                    logger.warning("OMDb: pinned IMDb ID %s for '%s' not found — searching by title",
+                                   pinned, title)
+                    omdb = None
+            if omdb is None:
+                omdb = get_omdb_data(title, api_key, year=year, resolver=None, rate_limiter=rate_limiter)
             time.sleep(delay)
 
             mc = get_metacritic_data(title, year=year, resolver=None, rate_limiter=rate_limiter)
             time.sleep(delay)
 
-            lb = get_letterboxd_data(title, year=year, resolver=None, rate_limiter=rate_limiter,
-                                     imdb_id=omdb.get("imdb_id"))
+            lb = None
+            if pinned:
+                lb = get_letterboxd_data_with_imdb_id(pinned, rate_limiter=rate_limiter)
+                if lb.get("url") is None:
+                    lb = None
+            if lb is None:
+                lb = get_letterboxd_data(title, year=year, resolver=None, rate_limiter=rate_limiter,
+                                         imdb_id=omdb.get("imdb_id"))
             time.sleep(delay)
+
+            omdb, mc, lb = _try_title_variants(
+                title, year, omdb, mc, lb, api_key, rate_limiter, delay,
+            )
+            found_ids[title] = omdb.get("imdb_id")
 
             scraped_metascore = mc.get("metascore")
             omdb_metascore = omdb.get("metascore") if omdb.get("imdb_id") else None
@@ -242,7 +372,9 @@ def fetch_all(
                 source_years = dict(existing.source_years)
                 # Year to tell Gemini and to check its answers against: the
                 # user's, else what the other sources agree on (None = unknown).
-                expected_year = resolve_year(years.get(title), source_years)
+                expected_year = resolve_year(
+                    years.get(title) or _title_year_hint(title), source_years,
+                )
 
                 gemini_ids = resolver.resolve_all_ids(title, year=expected_year, want=not_found)
 
@@ -269,6 +401,13 @@ def fetch_all(
                     found_title = result.get("title")
                     if found_title is None:
                         return None
+
+                    # A near-identical name is more likely a typo in the
+                    # workbook than a different film: offer it as a rename.
+                    if (typo_suggestions is not None and title not in typo_suggestions
+                            and _looks_like_typo(title, found_title)
+                            and not years_differ(result.get("year"), expected_year)):
+                        typo_suggestions[title] = found_title
 
                     resolver.mark_rejected(title, expected_year, key, candidate)
                     retry_method = getattr(resolver, "retry_rejected_id", None)
@@ -298,6 +437,7 @@ def fetch_all(
                 if omdb is not None:
                     imdb_rating = omdb.get("imdb_rating")
                     source_years["OMDb"] = omdb.get("year")
+                    found_ids[title] = omdb.get("imdb_id")
 
                 metascore = existing.metascore
                 review_count = existing.review_count
@@ -339,7 +479,37 @@ def fetch_all(
                     failed.append(title)
                 continue
 
+    if imdb_ratings is not None:
+        raw_scores = _fill_imdb_from_dataset(raw_scores, found_ids, imdb_ratings)
+
     return raw_scores, failed
+
+
+def _fill_imdb_from_dataset(raw_scores: list[RawScores], imdb_ids: dict,
+                            imdb_ratings) -> list[RawScores]:
+    """
+    Fill IMDB ratings OMDb didn't have from IMDb's daily ratings dataset,
+    for movies whose IMDb ID is known.  OMDb lags weeks behind on new releases.
+    """
+    need = {r.title: imdb_ids.get(r.title) for r in raw_scores
+            if r.imdb_rating is None and imdb_ids.get(r.title)}
+    if not need:
+        return raw_scores
+    try:
+        ratings = imdb_ratings.lookup(need.values())
+    except Exception as exc:  # the dataset is a bonus; never fail the run over it
+        logger.warning("IMDb: ratings dataset lookup failed: %s", exc)
+        return raw_scores
+
+    filled = []
+    for raw in raw_scores:
+        hit = ratings.get(need.get(raw.title))
+        if hit is not None:
+            rating, votes = hit
+            logger.info("IMDb: '%s' rated %.1f (%d votes) in IMDb's dataset", raw.title, rating, votes)
+            raw = dataclasses.replace(raw, imdb_rating=rating)
+        filled.append(raw)
+    return filled
 
 
 # ---------------------------------------------------------------------------
@@ -379,12 +549,35 @@ def _changed_fields(before: Optional[RawScores], after: RawScores) -> set:
     }
 
 
+# Columns that depend on the whole workbook's scores, not just the row's own.
+NORMALISED_COLUMNS = ("st.Metacritic", "st.Letterboxd", "st.IMDB", "TRUE")
+
+
+def _write_normalised(ws, ws_row: int, header_map: dict, ns: NormalisedScores) -> None:
+    """Write a row's normalised scores and TRUE; a None value leaves the cell as it was."""
+    for col_name in NORMALISED_COLUMNS:
+        value = getattr(ns, SCORE_COLUMN_MAP[col_name])
+        col_idx = header_map.get(col_name)
+        if value is not None and col_idx:
+            ws.cell(row=ws_row, column=col_idx, value=value)
+
+
+def _raw_changed(before: Optional[RawScores], after: RawScores) -> bool:
+    """True if any raw score differs from the workbook's value before the run."""
+    if before is None:
+        return True
+    return any(
+        getattr(before, f) != getattr(after, f)
+        for f in ("metascore", "review_count", "letterboxd_rating", "imdb_rating")
+    )
+
+
 def update_workbook(
     input_path: Path,
     output_path: Path,
     api_key: str,
     limit: Optional[int] = None,
-    target_movie: Optional[str] = None,
+    target_movie=None,
     delay: float = 1.0,
     verbose: bool = False,
     smart_update: bool = False,
@@ -392,6 +585,8 @@ def update_workbook(
     gemini_key: Optional[str] = None,
     random_order: bool = False,
     rate_limit: bool = True,
+    answers: Optional[Answers] = None,
+    imdb_dataset: bool = True,
 ):
     """
     Three-pass pipeline:
@@ -399,7 +594,14 @@ def update_workbook(
       Pass 2 - normalise_all: column-wide min-max normalisation
       Pass 3 - compute_all_composites: compute composite scores
     Then write results to output workbook.
+
+    *target_movie* is one title or a list of titles to update (default: all).
+    *answers* (from --answers) supplies renames, years, IMDb IDs and scores
+    without prompting; scores are tagged Manual like typed ones.
+    *imdb_dataset* enables filling IMDb ratings OMDb lacks from IMDb's
+    daily ratings dataset, cached in .imdb_cache next to the input.
     """
+    answers = answers or Answers()
     resolver = None
     if gemini_key:
         try:
@@ -415,6 +617,10 @@ def update_workbook(
     if rate_limit:
         rate_limiter = RateLimiter(base_delay=delay, max_delay=30.0)
         logger.info("Rate limiter enabled with base delay %.1fs", delay)
+
+    # Only downloads on the first lookup, and at most once a day.
+    imdb_ratings = ImdbRatings(Path(input_path).parent / ".imdb_cache") if imdb_dataset else None
+    typo_suggestions: dict = {}
 
     wb, ws = load_workbook_from_path(input_path)
     header_map = get_header_map(ws)
@@ -437,13 +643,32 @@ def update_workbook(
             continue
         movie_rows.append((title_cell.row, str(title).strip()))
 
-    years = read_years(ws, header_map, movie_rows)
+    _apply_answer_renames(ws, title_col, movie_rows, answers.renames)
 
-    if target_movie:
-        movie_rows = [(r, t) for r, t in movie_rows if t == target_movie]
+    years = read_years(ws, header_map, movie_rows)
+    imdb_ids = read_imdb_ids(ws, header_map, movie_rows)
+    row_of = {t: r for r, t in movie_rows}
+    for title in answers.titles() - set(row_of):
+        logger.warning("Answers: no movie titled '%s' in the workbook — ignored", title)
+    years.update({t: y for t, y in answers.years.items() if t in row_of})
+    for title, imdb_id in answers.imdb_ids.items():
+        if title in row_of:
+            imdb_ids[title] = imdb_id
+            write_imdb_id(ws, row_of[title], header_map, imdb_id)
+
+    targets = [target_movie] if isinstance(target_movie, str) else list(target_movie or [])
+    if targets:
+        # A movie renamed by --answers can still be named by its old title.
+        wanted = {answers.renames.get(t, t) for t in targets}
+        for title in sorted(wanted - set(row_of)):
+            logger.error("Movie '%s' not found in spreadsheet.", title)
+        movie_rows = [(r, t) for r, t in movie_rows if t in wanted]
         if not movie_rows:
-            logger.error("Movie '%s' not found in spreadsheet.", target_movie)
             sys.exit(1)
+        for title in sorted(answers.titles() & set(row_of) - wanted):
+            logger.warning("Answers: '%s' isn't one of the --movie titles — ignored", title)
+
+    answered = answers.titles() & {t for _, t in movie_rows}
 
     if random_order:
         random.shuffle(movie_rows)
@@ -457,7 +682,8 @@ def update_workbook(
         skipped = []
         filtered_rows = []
         for ws_row, title in movie_rows:
-            if should_update(ws, ws_row, header_map, today):
+            # A movie with answers waiting is always fetched, so they're applied.
+            if title in answered or should_update(ws, ws_row, header_map, today):
                 filtered_rows.append((ws_row, title))
             else:
                 skipped.append(title)
@@ -485,24 +711,38 @@ def update_workbook(
     # movies, smart-update leaves them alone until their wait is up.
     not_due = {
         title for ws_row, title in movie_rows
-        if smart_update and not should_ask(ws, ws_row, header_map, today)
+        if smart_update and title not in answered
+        and not should_ask(ws, ws_row, header_map, today)
     }
     skipped_titles: set = set()
 
-    raw_scores, failed = fetch_all(
-        movies, api_key=api_key, delay=delay, verbose=verbose,
-        resolver=resolver, rate_limiter=rate_limiter, years=years,
-    )
+    def fetch(titles: list, fetch_years: dict):
+        return fetch_all(
+            titles, api_key=api_key, delay=delay, verbose=verbose,
+            resolver=resolver, rate_limiter=rate_limiter, years=fetch_years,
+            imdb_ids=imdb_ids, imdb_ratings=imdb_ratings,
+            typo_suggestions=typo_suggestions,
+        )
+
+    raw_scores, failed = fetch(movies, years)
 
     prompt_scores = manual
     if manual:
-        entered_years, interrupted = prompt_unknown_years(raw_scores)
+        pins: dict = {}
+        entered_years, interrupted = prompt_unknown_years(
+            raw_scores,
+            candidates_for=lambda title, year: find_films_in_year(
+                title, year, api_key, rate_limiter=rate_limiter,
+            ),
+            pins=pins,
+        )
+        for title, imdb_id in pins.items():
+            imdb_ids[title] = imdb_id
+            write_imdb_id(ws, row_of[title], header_map, imdb_id)
+            logger.info("Pinned '%s' to IMDb %s", title, imdb_id)
         if entered_years:
             years.update(entered_years)
-            refetched, _ = fetch_all(
-                list(entered_years), api_key=api_key, delay=delay, verbose=verbose,
-                resolver=resolver, rate_limiter=rate_limiter, years=entered_years,
-            )
+            refetched, _ = fetch(list(entered_years), entered_years)
             by_title = {r.title: r for r in refetched}
             raw_scores = [
                 by_title.get(r.title, dataclasses.replace(r, year=entered_years.get(r.title, r.year)))
@@ -542,20 +782,42 @@ def update_workbook(
         )
         if old_title in years:
             years[new_title] = years.pop(old_title)
+        if old_title in imdb_ids:
+            imdb_ids[new_title] = imdb_ids.pop(old_title)
+        typo_suggestions.pop(old_title, None)
         scraped_by_title.pop(old_title, None)
         before_manual.pop(old_title, None)
         logger.info("Renamed '%s' to '%s'; fetching it again", old_title, new_title)
 
-        refetched, _ = fetch_all(
-            [new_title], api_key=api_key, delay=delay, verbose=verbose,
-            resolver=resolver, rate_limiter=rate_limiter, years=years,
-        )
+        refetched, _ = fetch([new_title], years)
         if not refetched:
             return None
         scraped_by_title[new_title] = _scraped_fields(refetched[0])
         filled = _fill_from_existing(refetched[0], existing_scores[new_title])
         before_manual[new_title] = filled
         return filled
+
+    # Scores from --answers: filled in like typed ones (and tagged Manual),
+    # except where a source supplied the score this run.
+    raw_scores, failed = _apply_answer_scores(
+        raw_scores, failed, answers.scores, scraped_by_title, existing_scores,
+    )
+
+    if prompt_scores and typo_suggestions:
+        accepted, interrupted = prompt_title_fixes(dict(typo_suggestions))
+        for old, new in accepted.items():
+            try:
+                refetched = retitle(old, new)
+            except ValueError as err:
+                print(f"  {err}")
+                continue
+            raw_scores = [r for r in raw_scores if r.title != old]
+            failed = [t for t in failed if t != old]
+            if refetched is not None:
+                raw_scores.append(refetched)
+            else:
+                failed.append(new)
+        prompt_scores = not interrupted
 
     raw_scores, failed, manual_unchanged = apply_manual_entry(
         raw_scores, failed, manual=prompt_scores, existing=existing_scores,
@@ -607,6 +869,7 @@ def update_workbook(
 
         # Read before writing — update_stability needs the old value for comparison.
         prev_comp = read_prev_composite(ws, ws_row, header_map)
+        prev_gaps = read_gap_state(ws, ws_row, header_map)
 
         for col_name, field_name in SCORE_COLUMN_MAP.items():
             value = getattr(ns, field_name)
@@ -635,7 +898,27 @@ def update_workbook(
         )
 
         is_unchanged = title in manual_unchanged
-        update_stability(ws, ws_row, header_map, ns.composite, prev_comp, today, manual_unchanged=is_unchanged)
+        gaps_changed = read_gap_state(ws, ws_row, header_map) != prev_gaps
+        update_stability(
+            ws, ws_row, header_map, ns.composite, prev_comp, today,
+            manual_unchanged=is_unchanged, gaps_changed=gaps_changed,
+        )
+
+    # A new movie or a changed score shifts the column-wide min/max, so the
+    # rows not fetched this run get their normalised scores and TRUE rewritten
+    # too.  Their raw scores, LastUpdated and StableWeeks are left as they are.
+    updated_rows = {ws_row for ws_row, title in movie_rows if title in fetched_titles}
+    if any(_raw_changed(existing_scores.get(t), scores_lookup[t]) for t in fetched_titles):
+        for ws_row, title in all_movie_rows_full:
+            if ws_row in updated_rows:
+                continue
+            ns = scores_by_title.get(title)
+            if ns is not None:
+                _write_normalised(ws, ws_row, header_map, ns)
+        logger.info(
+            "Scores changed: recalculated TRUE for %d other movie(s)",
+            len(all_movie_rows_full) - len(updated_rows),
+        )
 
     extend_table_to_stability_cols(ws)
 
@@ -647,7 +930,74 @@ def update_workbook(
         for t in failed:
             logger.warning("  - %s", t)
 
+    if typo_suggestions:
+        logger.warning("Possible title typos (fix with --manual, a 'title' line in "
+                       "--answers, or by editing the cell):")
+        for old, new in typo_suggestions.items():
+            logger.warning("  - '%s' → '%s'", old, new)
+
     return saved_path
+
+
+def _apply_answer_renames(ws, title_col: int, movie_rows: list, renames: dict) -> None:
+    """Rename rows as the --answers file says, updating *movie_rows* in place."""
+    taken = {t for _, t in movie_rows}
+    for old, new in renames.items():
+        index = next((i for i, (_, t) in enumerate(movie_rows) if t == old), None)
+        if index is None:
+            if new not in taken:
+                logger.warning("Answers: no movie titled '%s' to rename", old)
+            continue  # already renamed on an earlier run
+        if new in taken:
+            # Its answers would land on the other row; stop before fetching anything.
+            logger.error("Answers: can't rename '%s' to '%s' — that title is already in "
+                         "the workbook. Fix the answers file and run again.", old, new)
+            sys.exit(1)
+        ws_row = movie_rows[index][0]
+        ws.cell(row=ws_row, column=title_col, value=new)
+        movie_rows[index] = (ws_row, new)
+        taken.discard(old)
+        taken.add(new)
+        logger.info("Answers: renamed '%s' to '%s'", old, new)
+
+
+def _apply_answer_scores(raw_scores: list, failed: list, scores: dict,
+                         scraped_by_title: dict, existing: dict) -> tuple[list, list]:
+    """
+    Merge scores from --answers into *raw_scores*.  A score a source supplied
+    this run wins over the answer.  A movie whose fetch failed gets a row
+    built from its workbook values plus the answers, and leaves *failed*.
+    """
+    if not scores:
+        return raw_scores, failed
+
+    by_title = {r.title: r for r in raw_scores}
+    for title, values in scores.items():
+        raw = by_title.get(title)
+        if raw is None:
+            if title not in failed:
+                continue  # not part of this run; already warned about
+            raw = dataclasses.replace(
+                existing.get(title) or RawScores(title, None, None, 0, None), title=title,
+            )
+            failed = [t for t in failed if t != title]
+        scraped = scraped_by_title.get(title, set())
+        updates = {}
+        for field, value in values.items():
+            column = next(col for col, f in MANUAL_FIELDS.items() if f == field)
+            if column in scraped:
+                logger.info("Answers: kept the fetched %s for '%s' (%s) instead of %s",
+                            column, title, getattr(raw, field), value)
+                continue
+            updates[field] = value
+        by_title[title] = dataclasses.replace(raw, **updates)
+        if updates:
+            logger.info("Answers: filled %s for '%s'",
+                        ", ".join(next(c for c, f in MANUAL_FIELDS.items() if f == k)
+                                  for k in updates), title)
+
+    order = [r.title for r in raw_scores] + [t for t in by_title if t not in {r.title for r in raw_scores}]
+    return [by_title[t] for t in order], failed
 
 
 # ---------------------------------------------------------------------------
@@ -671,8 +1021,27 @@ def parse_args(argv=None):
         help="Pick N movies at random to process (useful for testing)"
     )
     parser.add_argument(
-        "--movie", default=None,
-        help="Only update a single movie by exact title"
+        "--movie", action="append", default=None, metavar="TITLE",
+        help="Only update this movie (exact title). Repeat to update several: "
+             "--movie \"Ray Gunn\" --movie \"Josephine\""
+    )
+    parser.add_argument(
+        "--answers", default=None, metavar="CSV",
+        help=(
+            "Answer --manual's questions from a file instead of prompting, for "
+            "scripted runs. One answer per line, with the header title,field,value; "
+            "fields are year, imdb_id, title (rename), metacritic, reviews, "
+            "letterboxd and imdb. Scores are tagged Manual like typed ones. "
+            "Works with or without --manual (which then asks only about what's "
+            "still blank)."
+        )
+    )
+    parser.add_argument(
+        "--no-imdb-dataset", action="store_false", dest="imdb_dataset",
+        help=(
+            "Don't fill IMDb ratings OMDb is missing from IMDb's daily ratings "
+            "dataset (downloaded at most once a day into .imdb_cache)."
+        )
     )
     parser.add_argument(
         "--delay", type=float, default=1.0,
@@ -774,6 +1143,14 @@ def main(argv=None):
 
     output_path = Path(args.output) if args.output else input_path
 
+    answers = None
+    if args.answers:
+        try:
+            answers = load_answers(args.answers)
+        except AnswersError as exc:
+            logger.error("%s", exc)
+            sys.exit(1)
+
     logger.info("Input:  %s", input_path)
     logger.info("Output: %s", output_path)
 
@@ -807,6 +1184,8 @@ def main(argv=None):
         gemini_key=gemini_key,
         random_order=args.random,
         rate_limit=not args.no_rate_limit,
+        answers=answers,
+        imdb_dataset=args.imdb_dataset,
     )
 
     if not args.no_open:

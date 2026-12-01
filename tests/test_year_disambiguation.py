@@ -354,7 +354,7 @@ class TestWorkbookYear(unittest.TestCase):
         from scoring import RawScores
 
         def fetch_all(movies, api_key, delay=0.0, verbose=False, resolver=None,
-                      rate_limiter=None, years=None):
+                      rate_limiter=None, years=None, **kwargs):
             years = years or {}
             calls.append((list(movies), dict(years)))
             out = []
